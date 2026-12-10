@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Strefy dostaw – demo</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+body{margin:0;background:#fafafa;color:#1d1d1f;font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+header{padding:28px 16px 8px;max-width:760px;margin:0 auto}
+h1{font-size:28px;line-height:1.15;margin:0 0 6px}
+header p{margin:0;color:#555}
+main{padding:12px 16px 40px}
+footer{max-width:760px;margin:0 auto;padding:0 16px 32px;font-size:13px;color:#777}
+.sd-wrap{max-width:760px;margin:0 auto;font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#1d1d1f}
+.sd-lbl{display:block;font-weight:600;margin:0 0 6px}
+.sd-row{display:flex;gap:8px;flex-wrap:wrap}
+.sd-in{flex:1 1 240px;min-width:0;font-size:16px;padding:12px 14px;border:1px solid #c9c9cf;border-radius:8px;-webkit-appearance:none;appearance:none}
+.sd-in:focus{outline:2px solid #1c7ed6;outline-offset:1px;border-color:#1c7ed6}
+.sd-btn{font-size:16px;font-weight:600;padding:12px 20px;border:0;border-radius:8px;background:#1d1d1f;color:#fff;cursor:pointer;-webkit-appearance:none;appearance:none}
+.sd-btn:disabled{opacity:.6}
+.sd-list{margin:0 0 12px;display:grid;gap:4px}
+.sd-list[hidden]{display:none}
+.sd-list button{text-align:left;font-size:14px;padding:10px 12px;border:1px solid #dcdce0;border-radius:8px;background:#fff;cursor:pointer}
+.sd-list button:hover{background:#f3f3f5}
+.sd-res{margin:12px 0;padding:0;min-height:1.5em}
+.sd-res.sd-ok{padding:12px 14px;border-radius:8px;background:#ebfbee;border:1px solid #b2f2bb}
+.sd-res.sd-no{padding:12px 14px;border-radius:8px;background:#fff5f5;border:1px solid #ffc9c9}
+.sd-addr{display:block;font-size:13px;color:#555;margin-bottom:2px}
+.sd-map{height:380px;border-radius:10px;overflow:hidden;border:1px solid #dcdce0}
+@media(max-width:600px){.sd-map{height:300px}}
+.sd-leg{list-style:none;padding:0;margin:10px 0 0;font-size:14px;display:grid;gap:4px}
+.sd-leg i{display:inline-block;width:12px;height:12px;border-radius:3px;margin-right:8px;vertical-align:-1px}
+.sd-leg b{margin-right:6px}
+.sd-note{font-size:13px;color:#666;margin:8px 0 0}
+.sd-pin span{display:block;width:100%;height:100%;border-radius:50%;border:3px solid #fff;box-shadow:0 1px 4px rgba(0,0,0,.45)}
+.sd-pin-shop span{background:#1d1d1f}
+.sd-pin-home span{background:#1c7ed6;border-radius:50% 50% 50% 0;transform:rotate(-45deg)}
+
+</style>
+</head>
+<body>
+<header>
+<h1>Sprawdź, czy dowieziemy pod Twój adres</h1>
+<p>Wpisz ulicę i numer – od razu zobaczysz strefę, koszt dostawy i minimalne zamówienie.</p>
+</header>
+<main><div class="sd-wrap" id="strefy"></div></main>
+<footer>Wersja demonstracyjna: lokal, strefy i ceny są przykładowe. Mapa: OpenStreetMap, wyszukiwanie adresów: Nominatim.</footer>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+/* Strefy dostaw – sprawdzanie adresu (Leaflet + OpenStreetMap + Nominatim, bez Google API) */
+(function () {
+  'use strict';
+
+  function pointInRing(lng, lat, ring) {
+    var inside = false;
+    for (var i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+      var xi = ring[i][0], yi = ring[i][1], xj = ring[j][0], yj = ring[j][1];
+      if (((yi > lat) !== (yj > lat)) && (lng < (xj - xi) * (lat - yi) / (yj - yi) + xi)) inside = !inside;
+    }
+    return inside;
+  }
+
+  function pointInFeature(lng, lat, f) {
+    var g = f.geometry, polys = g.type === 'Polygon' ? [g.coordinates] : g.type === 'MultiPolygon' ? g.coordinates : [];
+    for (var p = 0; p < polys.length; p++) {
+      if (!pointInRing(lng, lat, polys[p][0])) continue;
+      var inHole = false;
+      for (var h = 1; h < polys[p].length; h++) if (pointInRing(lng, lat, polys[p][h])) { inHole = true; break; }
+      if (!inHole) return true;
+    }
+    return false;
+  }
+
+  function zl(v) { return v === 0 ? 'za darmo' : v.toFixed(2).replace('.', ',') + ' zł'; }
+  function esc(s) { return String(s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
+
+  function geocode(q, cfg) {
+    var vb = cfg.viewbox ? '&viewbox=' + cfg.viewbox.join(',') + '&bounded=1' : '';
+    var url = 'https://nominatim.openstreetmap.org/search?format=jsonv2&limit=8&addressdetails=1&accept-language=pl&countrycodes=pl' + vb + '&q=' + encodeURIComponent(q);
+    return fetch(url, { headers: { 'Accept': 'application/json' } })
+      .then(function (r) { if (!r.ok) throw new Error('nominatim ' + r.status); return r.json(); })
+      .then(function (a) {
+        return a.map(function (x) {
+          var ad = x.address || {}, street = ad.road || ad.pedestrian || ad.square || ad.hamlet || x.name || '';
+          var label = [street + (ad.house_number ? ' ' + ad.house_number : ''), ad.postcode, ad.city || ad.town || ad.village || ''].filter(Boolean).join(', ');
+          return { lat: +x.lat, lng: +x.lon, label: label || x.display_name };
+        });
+      })
+      .catch(function () {
+        // zapasowo: Photon (komoot), też darmowy i oparty o OSM
+        var c = cfg.center;
+        return fetch('https://photon.komoot.io/api/?limit=5&lat=' + c[0] + '&lon=' + c[1] + '&q=' + encodeURIComponent(q))
+          .then(function (r) { return r.json(); })
+          .then(function (j) {
+            return (j.features || []).map(function (f) {
+              var p = f.properties, parts = [p.street ? p.street + (p.housenumber ? ' ' + p.housenumber : '') : p.name, p.postcode, p.city].filter(Boolean);
+              return { lat: f.geometry.coordinates[1], lng: f.geometry.coordinates[0], label: parts.join(', ') };
+            });
+          });
+      });
+  }
+
+  function init(el, cfg) {
+    var zones = cfg.zones.features.slice().sort(function (a, b) { return a.properties.koszt - b.properties.koszt; });
+    el.innerHTML =
+      '<form class="sd-form" autocomplete="off">' +
+        '<label class="sd-lbl" for="' + el.id + '-q">Wpisz adres dostawy</label>' +
+        '<div class="sd-row"><input id="' + el.id + '-q" class="sd-in" type="text" placeholder="np. ' + esc(cfg.przyklad || 'ulica 12, miasto') + '" required>' +
+        '<button class="sd-btn" type="submit">Sprawdź</button></div>' +
+      '</form>' +
+      '<div class="sd-res" aria-live="polite"></div>' +
+      '<div class="sd-list" hidden></div>' +
+      '<div class="sd-map"></div>' +
+      '<ul class="sd-leg"></ul>' +
+      '<p class="sd-note">Możesz też kliknąć punkt na mapie.</p>';
+
+    var form = el.querySelector('.sd-form'), input = el.querySelector('.sd-in'), list = el.querySelector('.sd-list'),
+        res = el.querySelector('.sd-res'), btn = el.querySelector('.sd-btn');
+
+    var map = L.map(el.querySelector('.sd-map'), { scrollWheelZoom: false }).setView(cfg.center, cfg.zoom || 12);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
+    }).addTo(map);
+
+    zones.slice().reverse().forEach(function (f) {
+      L.geoJSON(f, { style: { color: f.properties.kolor, weight: 2, fillOpacity: 0.12 } }).addTo(map);
+    });
+    var shop = L.divIcon({ className: 'sd-pin sd-pin-shop', html: '<span></span>', iconSize: [22, 22], iconAnchor: [11, 11] });
+    var home = L.divIcon({ className: 'sd-pin sd-pin-home', html: '<span></span>', iconSize: [20, 20], iconAnchor: [10, 20] });
+    L.marker(cfg.center, { icon: shop, title: cfg.nazwaLokalu || 'Lokal' }).addTo(map);
+    var marker = null;
+
+    el.querySelector('.sd-leg').innerHTML = zones.map(function (f) {
+      var p = f.properties;
+      return '<li><i style="background:' + esc(p.kolor) + '"></i><b>' + esc(p.nazwa) + '</b> dostawa ' + zl(p.koszt) +
+        ', min. zamówienie ' + zl(p.minimum).replace('za darmo', '0 zł') + (p.czas ? ', ok. ' + esc(p.czas) : '') + '</li>';
+    }).join('');
+
+    function check(lat, lng, label) {
+      list.hidden = true;
+      if (marker) map.removeLayer(marker);
+      marker = L.marker([lat, lng], { icon: home }).addTo(map);
+      var hit = null;
+      for (var i = 0; i < zones.length; i++) if (pointInFeature(lng, lat, zones[i])) { hit = zones[i].properties; break; }
+      var where = label ? '<span class="sd-addr">' + esc(label) + '</span>' : '';
+      if (hit) {
+        res.className = 'sd-res sd-ok';
+        res.innerHTML = where + '<strong>Dowozimy pod ten adres.</strong> ' + esc(hit.nazwa) + ': dostawa ' + zl(hit.koszt) +
+          ', minimalne zamówienie ' + zl(hit.minimum).replace('za darmo', '0 zł') + (hit.czas ? ', czas ok. ' + esc(hit.czas) : '') + '.';
+        map.fitBounds(L.latLngBounds([cfg.center, [lat, lng]]).pad(0.35));
+      } else {
+        res.className = 'sd-res sd-no';
+        res.innerHTML = where + '<strong>Ten adres jest poza strefą dostaw.</strong> ' + esc(cfg.pozaStrefa || 'Zapraszamy po odbiór osobisty.');
+        map.fitBounds(L.latLngBounds([cfg.center, [lat, lng]]).pad(0.25));
+      }
+      if (typeof cfg.onResult === 'function') cfg.onResult(hit, { lat: lat, lng: lng, label: label });
+    }
+
+    form.addEventListener('submit', function (e) {
+      e.preventDefault();
+      var q = input.value.trim();
+      if (!q) return;
+      if (cfg.miasto && q.toLowerCase().indexOf(cfg.miasto.toLowerCase()) === -1) q += ', ' + cfg.miasto;
+      btn.disabled = true; res.className = 'sd-res'; res.textContent = 'Szukam adresu…';
+      geocode(q, cfg).then(function (a) {
+        btn.disabled = false;
+        var seen = {};
+        a = a.filter(function (x) { var k = x.label.toLowerCase(); if (seen[k]) return false; seen[k] = 1; return true; }).slice(0, 5);
+        if (!a.length) { res.className = 'sd-res sd-no'; res.textContent = 'Nie znaleźliśmy takiego adresu. Sprawdź pisownię albo kliknij na mapie.'; return; }
+        if (a.length === 1) return check(a[0].lat, a[0].lng, a[0].label);
+        res.textContent = 'Wybierz właściwy adres:';
+        list.innerHTML = a.map(function (x, i) { return '<button type="button" data-i="' + i + '">' + esc(x.label) + '</button>'; }).join('');
+        list.hidden = false;
+        list.onclick = function (ev) { var b = ev.target.closest('button'); if (b) { var x = a[+b.dataset.i]; check(x.lat, x.lng, x.label); } };
+      }).catch(function () {
+        btn.disabled = false; res.className = 'sd-res sd-no'; res.textContent = 'Wyszukiwarka adresów chwilowo nie odpowiada. Kliknij swój adres na mapie.';
+      });
+    });
+
+    map.on('click', function (e) { check(e.latlng.lat, e.latlng.lng, ''); });
+    return { map: map, check: check };
+  }
+
+  window.StrefyDostaw = { init: init, pointInFeature: pointInFeature };
+})();
+
+</script>
+<script>
+StrefyDostaw.init(document.getElementById('strefy'), {
+  center: [50.6684, 17.9227], zoom: 12, miasto: 'Opole', nazwaLokalu: 'Lokal (przykład)',
+  przyklad: 'Ozimska 48', pozaStrefa: 'Zapraszamy po odbiór osobisty.',
+  zones: {"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {"nazwa": "Strefa 1", "koszt": 0, "minimum": 40, "czas": "30–40 min", "kolor": "#2f9e44"}, "geometry": {"type": "Polygon", "coordinates": [[[17.9227, 50.69078], [17.93073, 50.6907], [17.93859, 50.68931], [17.94418, 50.68547], [17.95022, 50.68231], [17.95359, 50.67783], [17.95379, 50.6729], [17.95333, 50.6684], [17.95075, 50.66434], [17.95133, 50.65966], [17.94998, 50.65461], [17.94627, 50.64966], [17.93928, 50.64657], [17.93074, 50.64607], [17.9227, 50.64846], [17.91591, 50.64954], [17.90879, 50.6501], [17.90174, 50.65174], [17.89683, 50.65532], [17.89278, 50.65927], [17.88739, 50.66329], [17.88631, 50.6684], [17.88466, 50.6739], [17.8906, 50.6782], [17.89819, 50.68079], [17.90498, 50.68249], [17.91003, 50.68508], [17.91528, 50.68901], [17.9227, 50.69078]]]}}, {"type": "Feature", "properties": {"nazwa": "Strefa 2", "koszt": 7, "minimum": 60, "czas": "40–55 min", "kolor": "#f08c00"}, "geometry": {"type": "Polygon", "coordinates": [[[17.9227, 50.71352], [17.93869, 50.71281], [17.95366, 50.70915], [17.96646, 50.70318], [17.97706, 50.69588], [17.98004, 50.6859], [17.98049, 50.67676], [17.98183, 50.6684], [17.98684, 50.65912], [17.98758, 50.6486], [17.98205, 50.6384], [17.96977, 50.63099], [17.95285, 50.62872], [17.93696, 50.62879], [17.9227, 50.62735], [17.90816, 50.62803], [17.89483, 50.63172], [17.88176, 50.63586], [17.87045, 50.64199], [17.85768, 50.64856], [17.84867, 50.65769], [17.84783, 50.6684], [17.85156, 50.67869], [17.86666, 50.6855], [17.87653, 50.69174], [17.88406, 50.69911], [17.89452, 50.70549], [17.90688, 50.71233], [17.9227, 50.71352]]]}}, {"type": "Feature", "properties": {"nazwa": "Strefa 3", "koszt": 12, "minimum": 90, "czas": "55–75 min", "kolor": "#e03131"}, "geometry": {"type": "Polygon", "coordinates": [[[17.9227, 50.7378], [17.94788, 50.73833], [17.97214, 50.73347], [17.99132, 50.72293], [18.00492, 50.70996], [18.00898, 50.69474], [18.01835, 50.68224], [18.02805, 50.6684], [18.03516, 50.65213], [18.03036, 50.63554], [18.01532, 50.62159], [17.99231, 50.61308], [17.96758, 50.60933], [17.94571, 50.60451], [17.9227, 50.60454], [17.89947, 50.6039], [17.87764, 50.6091], [17.85497, 50.61457], [17.83336, 50.62324], [17.81696, 50.63613], [17.80787, 50.65179], [17.81111, 50.6684], [17.82736, 50.68219], [17.83668, 50.69465], [17.84685, 50.70674], [17.85776, 50.72001], [17.87527, 50.73082], [17.89722, 50.73917], [17.9227, 50.7378]]]}}]}
+});
+</script>
+</body>
+</html>
